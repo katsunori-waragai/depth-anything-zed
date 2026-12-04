@@ -1,6 +1,7 @@
 ./data
 *.trt
 *.onnx
+*.onnx.data
 *.pth
 .idea/
 # Byte-compiled / optimized / DLL files

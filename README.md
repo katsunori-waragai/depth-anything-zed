@@ -25,6 +25,31 @@ This scripts assume cameras by StereoLabs.
 sh docker_build.sh
 sh docker_run.sh
 ```
+
+## Install on x86_64 Linux (without Docker)
+Checked with Ubuntu 24.04, Python 3.12, RTX 5080 Laptop GPU (driver with CUDA 13.x), ZED (USB 3.0).
+
+On x86_64, TensorRT and the CUDA runtime are installed from pip, so a local CUDA toolkit and pycuda are not needed
+(`DepthEngine` uses torch for GPU buffers when pycuda is not installed).
+[uv](https://docs.astral.sh/uv/) is used to make the virtual environment.
+
+```commandline
+make venv_x86             # .venv with depanyzed, torch, tensorrt-cu13
+make model_x86            # export ONNX and TensorRT engines to ./weights
+make install_zed_sdk_x86  # ZED SDK (needs sudo; run as a normal user)
+make zed_python_api_x86   # pyzed into .venv
+source .venv/bin/activate
+```
+- `make install_zed_sdk_x86` and `make zed_python_api_x86` are only needed for the scripts using ZED SDK
+  (`zed_depth_anything.py`, `zed_scaled_depth_anything.py`). `usb_depth_anything.py` works without them.
+- To use another ZED SDK build, set `ZED_SDK_X86_URL`. e.g. `make install_zed_sdk_x86 ZED_SDK_X86_URL=https://download.stereolabs.com/zedsdk/5.3/cu12/ubuntu22`
+- TensorRT 11 has no FP16 builder flag, so the engines are built in FP32 there.
+- A laptop may have its own webcams as `/dev/video0` etc. Find the ZED with
+  `for d in /sys/class/video4linux/video*; do echo "$d $(cat $d/name)"; done`
+  and pass its index:
+```commandline
+python3 usb_depth_anything.py --camera 4
+```
 # model conversion from onnx model to TRT model
 for the first time execute as follows 
 ```commandline

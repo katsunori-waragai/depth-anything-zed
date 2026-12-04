@@ -59,18 +59,23 @@ def export(
     # ONNX to TensorRT
     logger = trt.Logger(trt.Logger.VERBOSE)
     builder = trt.Builder(logger)
-    network = builder.create_network(1 << (int)(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH"):
+        network = builder.create_network(1 << (int)(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    else:
+        network = builder.create_network(0)  # TensorRT >= 11: networks are always explicit batch
     parser = trt.OnnxParser(network, logger)
 
-    with open(onnx_path, "rb") as model:
-        if not parser.parse(model.read()):
-            for error in range(parser.num_errors):
-                print(parser.get_error(error))
-            raise ValueError("Failed to parse the ONNX model.")
+    # parse_from_file also resolves external weight files (*.onnx.data) written by recent torch exporters.
+    if not parser.parse_from_file(str(onnx_path)):
+        for error in range(parser.num_errors):
+            print(parser.get_error(error))
+        raise ValueError("Failed to parse the ONNX model.")
 
     # Set up the builder config
     config = builder.create_builder_config()
-    config.set_flag(trt.BuilderFlag.FP16)  # FP16
+    if hasattr(trt.BuilderFlag, "FP16"):
+        config.set_flag(trt.BuilderFlag.FP16)  # FP16
+    # TensorRT >= 11 has no FP16 flag (networks are strongly typed), so the engine is built in FP32.
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)  # 2 GB
 
     serialized_engine = builder.build_serialized_network(network, config)
