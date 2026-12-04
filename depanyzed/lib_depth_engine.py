@@ -12,8 +12,15 @@ import cv2
 import numpy as np
 
 import tensorrt as trt
-import pycuda.driver as cuda
 from torchvision.transforms import Compose
+
+try:
+    # Jetson (JetPack): pycuda manages the CUDA context and buffers.
+    import pycuda.driver as cuda
+except ImportError:
+    # x86_64 Linux: pycuda needs a local CUDA toolkit to build, so torch manages the buffers instead.
+    cuda = None
+    import torch
 
 from depanyzed import transform
 
@@ -104,7 +111,8 @@ class DepthEngine:
         self.record = record
         self.save = save
         self.grayscale = grayscale
-        self.cfx = cuda.Device(0).make_context()
+        if cuda is not None:
+            self.cfx = cuda.Device(0).make_context()
 
         # Initialize the raw data
         # Depth map without any postprocessing -> float32
@@ -119,16 +127,34 @@ class DepthEngine:
         self.context = self.engine.create_execution_context()
         print(f"Engine loaded from {trt_engine_path}")
 
-        # Allocate pagelocked memory
-        self.h_input = cuda.pagelocked_empty(trt.volume((1, 3, self.width, self.height)), dtype=np.float32)
-        self.h_output = cuda.pagelocked_empty(trt.volume((1, 1, self.width, self.height)), dtype=np.float32)
+        input_shape = (1, 3, self.width, self.height)
+        output_shape = (1, 1, self.width, self.height)
+        if cuda is not None:
+            # Allocate pagelocked memory
+            self.h_input = cuda.pagelocked_empty(trt.volume(input_shape), dtype=np.float32)
+            self.h_output = cuda.pagelocked_empty(trt.volume(output_shape), dtype=np.float32)
 
-        # Allocate device memory
-        self.d_input = cuda.mem_alloc(self.h_input.nbytes)
-        self.d_output = cuda.mem_alloc(self.h_output.nbytes)
+            # Allocate device memory
+            self.d_input = cuda.mem_alloc(self.h_input.nbytes)
+            self.d_output = cuda.mem_alloc(self.h_output.nbytes)
 
-        # Create a cuda stream
-        self.cuda_stream = cuda.Stream()
+            # Create a cuda stream
+            self.cuda_stream = cuda.Stream()
+            input_address, output_address = int(self.d_input), int(self.d_output)
+        else:
+            self.d_input = torch.empty(input_shape, dtype=torch.float32, device="cuda")
+            self.d_output = torch.empty(output_shape, dtype=torch.float32, device="cuda")
+            self.torch_stream = torch.cuda.Stream()
+            input_address, output_address = self.d_input.data_ptr(), self.d_output.data_ptr()
+
+        # TensorRT >= 10 removed execute_async_v2(bindings=...); bind the I/O tensors by name instead.
+        # Keep execute_async_v2 where it exists (Jetson, TensorRT 8.x) to leave that path unchanged.
+        self.use_v3 = cuda is None or not hasattr(self.context, "execute_async_v2")
+        if self.use_v3:
+            for i in range(self.engine.num_io_tensors):
+                name = self.engine.get_tensor_name(i)
+                is_input = self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+                self.context.set_tensor_address(name, input_address if is_input else output_address)
 
         # Transform functions
         self.transform = Compose(
@@ -204,6 +230,16 @@ class DepthEngine:
 
         t0 = time.time()
 
+        if cuda is None:
+            depth = self._infer_torch(image)
+        else:
+            depth = self._infer_pycuda(image)
+
+        print(f"Inference time: {time.time() - t0:.4f}s")
+
+        return self.postprocess(depth)  # Postprocess the depth map
+
+    def _infer_pycuda(self, image: np.ndarray) -> np.ndarray:
         # Copy the input image to the pagelocked memory
         np.copyto(self.h_input, image.ravel())
 
@@ -211,17 +247,25 @@ class DepthEngine:
         self.cfx.push()
 
         cuda.memcpy_htod_async(self.d_input, self.h_input, self.cuda_stream)
-        self.context.execute_async_v2(
-            bindings=[int(self.d_input), int(self.d_output)], stream_handle=self.cuda_stream.handle
-        )
+        if self.use_v3:
+            self.context.execute_async_v3(self.cuda_stream.handle)
+        else:
+            self.context.execute_async_v2(
+                bindings=[int(self.d_input), int(self.d_output)], stream_handle=self.cuda_stream.handle
+            )
         cuda.memcpy_dtoh_async(self.h_output, self.d_output, self.cuda_stream)
         self.cuda_stream.synchronize()
 
         self.cfx.pop()
+        return self.h_output
 
-        print(f"Inference time: {time.time() - t0:.4f}s")
-
-        return self.postprocess(self.h_output)  # Postprocess the depth map
+    def _infer_torch(self, image: np.ndarray) -> np.ndarray:
+        with torch.cuda.stream(self.torch_stream):
+            self.d_input.copy_(torch.from_numpy(np.ascontiguousarray(image, dtype=np.float32)))
+            self.context.execute_async_v3(self.torch_stream.cuda_stream)
+            depth = self.d_output.cpu().numpy()
+        self.torch_stream.synchronize()
+        return depth
 
     def infer_anysize(self, image: np.ndarray):
         h, w = image.shape[:2]

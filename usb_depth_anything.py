@@ -11,7 +11,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-import pycuda.autoinit  # don't remove. Otherwise import pycuda.autoinit
+try:
+    import pycuda.autoinit  # don't remove on Jetson. Otherwise import pycuda.autoinit
+except ImportError:
+    pass  # x86_64 Linux: DepthEngine uses torch instead of pycuda
 
 from depanyzed import simpleply
 import depanyzed
@@ -37,7 +40,7 @@ def depth_for_usb(args):
     )
     save_ply = False
     DEPTH_ANYTHING_SIZE = (960, 540)
-    cap = cv2.VideoCapture(0)
+    cap = cv2.VideoCapture(args.camera)
     while True:
         _, orig_frame = cap.read()
         # stereo camera left part
@@ -85,6 +88,7 @@ def depth_for_usb(args):
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description="depth-anything using zed2i as usb camera")
+    args.add_argument("--camera", type=int, default=0, help="camera index of ZED (N for /dev/videoN)")
     args.add_argument("--frame_rate", type=int, default=15, help="Frame rate of the camera")
     args.add_argument("--raw", action="store_true", help="Use only the raw depth map")
     args.add_argument("--stream", action="store_true", help="Stream the results")
